@@ -676,6 +676,157 @@ renderAll();
     return res;
   };
 })();
+</script> <script>
+(function () {
+  if (window.__gikohAddonLoaded) return;
+  window.__gikohAddonLoaded = true;
+
+  const MOOD_KEY = 'gikoh_mood_v1';
+  const validMoods = ['normal', 'gece', 'esprili'];
+  let currentMood = validMoods.includes(localStorage.getItem(MOOD_KEY))
+    ? localStorage.getItem(MOOD_KEY)
+    : 'normal';
+
+  const bar = document.createElement('div');
+  bar.id = 'gikoh-extras-bar';
+  bar.style.cssText = [
+    'position:fixed',
+    'right:14px',
+    'bottom:14px',
+    'z-index:9999',
+    'display:flex',
+    'gap:6px',
+    'align-items:center',
+    'padding:6px 8px',
+    'border-radius:12px',
+    'background:rgba(20,17,36,0.88)',
+    'border:1px solid rgba(255,255,255,0.14)',
+    'backdrop-filter:blur(8px)',
+    'color:#f3efff',
+    'font:12px/1 system-ui,sans-serif'
+  ].join(';');
+
+  const select = document.createElement('select');
+  select.title = 'Ruh hali';
+  select.style.cssText = 'background:#2b2349;color:#f3efff;border:1px solid rgba(255,255,255,0.18);border-radius:8px;padding:5px 8px;cursor:pointer;';
+  [
+    ['normal', 'Mod: Normal'],
+    ['gece', 'Mod: Gece'],
+    ['esprili', 'Mod: Esprili']
+  ].forEach(([val, label]) => {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = label;
+    if (val === currentMood) opt.selected = true;
+    select.appendChild(opt);
+  });
+
+  select.addEventListener('change', () => {
+    currentMood = validMoods.includes(select.value) ? select.value : 'normal';
+    localStorage.setItem(MOOD_KEY, currentMood);
+  });
+
+  const exportBtn = document.createElement('button');
+  exportBtn.type = 'button';
+  exportBtn.textContent = '.md İndir';
+  exportBtn.style.cssText = 'background:#4b3688;color:#fff;border:0;border-radius:8px;padding:6px 10px;cursor:pointer;';
+  exportBtn.addEventListener('click', () => {
+    const log = document.getElementById('log');
+    const lines = ['# Gikoh Sohbet Kaydı', ''];
+    if (log) {
+      const items = log.querySelectorAll('.msg, [data-role], p');
+      if (items.length) {
+        items.forEach((el) => {
+          const txt = (el.innerText || '').trim();
+          if (txt) lines.push('- ' + txt.replace(/\n+/g, ' / '), '');
+        });
+      } else {
+        lines.push((log.innerText || '').trim());
+      }
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'gikoh-sohbet.md';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+
+  bar.append(select, exportBtn);
+  document.body.appendChild(bar);
+
+  const origFetch = window.fetch;
+  window.fetch = async function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    let nextInit = init;
+
+    if (url.includes('/api/chat') && init && typeof init.body === 'string') {
+      try {
+        const payload = JSON.parse(init.body);
+        if (!payload.mood) payload.mood = currentMood;
+
+        const msgs = Array.isArray(payload.messages) ? payload.messages : [];
+        const last = msgs[msgs.length - 1];
+        const cmd = last && typeof last.content === 'string' ? last.content.trim() : '';
+
+        if (cmd === '/saat') {
+          const now = new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+          return new Response(JSON.stringify({ text: `Şu an saat ${now}.`, sources: [], images: [], mood: currentMood }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' }
+          });
+        }
+
+        const modMatch = /^\/mod\s+(normal|gece|esprili)$/i.exec(cmd);
+        if (modMatch) {
+          currentMood = modMatch[1].toLowerCase();
+          localStorage.setItem(MOOD_KEY, currentMood);
+          select.value = currentMood;
+          return new Response(JSON.stringify({ text: `Ruh halim "${currentMood}" moduna geçti.`, sources: [], images: [], mood: currentMood }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' }
+          });
+        }
+
+        nextInit = Object.assign({}, init, { body: JSON.stringify(payload) });
+      } catch {}
+    }
+
+    const res = await origFetch.call(this, input, nextInit);
+
+    try {
+      if (url.includes('/api/chat') && res.ok) {
+        res.clone().json().then((data) => {
+          if (!data || !Array.isArray(data.images) || !data.images.length) return;
+          const log = document.getElementById('log');
+          if (!log) return;
+
+          setTimeout(() => {
+            const wrap = document.createElement('div');
+            wrap.style.cssText = 'display:grid;gap:10px;margin-top:8px;width:min(84%,520px);grid-template-columns:' +
+              (data.images.length > 1 ? 'repeat(2,minmax(0,1fr))' : '1fr');
+
+            data.images.forEach((src) => {
+              const box = document.createElement('div');
+              box.className = 'gen';
+              const img = document.createElement('img');
+              img.alt = 'Gikoh görseli';
+              img.style.cssText = 'width:100%;border-radius:12px;display:block;';
+              img.src = src;
+              box.appendChild(img);
+              wrap.appendChild(box);
+            });
+
+            log.appendChild(wrap);
+            log.scrollTop = log.scrollHeight;
+          }, 150);
+        }).catch(() => {});
+      }
+    } catch {}
+
+    return res;
+  };
+})();
 </script>
 </body>
 </html>
