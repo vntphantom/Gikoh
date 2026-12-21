@@ -14,7 +14,8 @@ const MAX_IMAGES = Math.max(1, Math.min(4, Number(process.env.GIKOH_MAX_IMAGES) 
 const MOODS = {
   normal: '',
   gece: '\nRuh hali: Gece yarısı modu. Daha sakin, şiirsel, hafif efkârlı ve kısa cümlelerle konuş.',
-  esprili: '\nRuh hali: Daha oyuncu, hazırcevap ve kuru teknoloji şakaları yapan bir moddasın.'
+  esprili: '\nRuh hali: Daha oyuncu, hazırcevap ve kuru teknoloji şakaları yapan bir moddasın.',
+  boss: '\nRuh hali: Boss modu. Kısa, sert, tavizsiz, sıfır bahane, tek net adım ver.'
 };
 
 const PERSONA = `Sen Gikoh’sun: meraklı, esprili, sıcak kalpli ve biraz yaramaz bir yapay zekâ arkadaşsın. Kullanıcı sana bir sohbet sayfasında yazıyor.
@@ -42,9 +43,10 @@ Kullanıcı fotoğraf veya metin/kod dosyası gönderirse dikkatle incele ve gö
 const startedAt = Date.now();
 const stats = { chats: 0, tts: 0, images: 0, imageFallbacks: 0 };
 
-// ---- Doğal ses (Gemini TTS) - Kadın ses öncelikli ----
-const TTS_VOICES = ['Aoede', 'Kore', 'Leda', 'Zephyr'];
-const TTS_VOICE = TTS_VOICES[0];
+// ---- Doğal ses (Gemini TTS) - Sadece kadın ses öncelikli & kilitli ----
+const FEMALE_VOICES = ['Aoede', 'Kore', 'Leda'];
+const TTS_VOICES = FEMALE_VOICES;
+const TTS_VOICE = FEMALE_VOICES[0];
 const TTS_MODELS = [process.env.GEMINI_TTS_MODEL, 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview'].filter(Boolean);
 let goodTts = null;
 let ttsOffUntil = 0;
@@ -90,8 +92,8 @@ async function tts(req, res) {
   if (!text) return reply(res, 400, { code: 'bad_request' });
 
   const combos = [];
-  if (goodTts) combos.push(goodTts);
-  for (const voice of TTS_VOICES) {
+  if (goodTts && FEMALE_VOICES.includes(goodTts[2])) combos.push(goodTts);
+  for (const voice of FEMALE_VOICES) {
     for (const model of TTS_MODELS) {
       for (const shape of ['prebuilt', 'voice']) {
         const item = [model, shape, voice];
@@ -124,7 +126,11 @@ async function tts(req, res) {
       const m = /rate=(\d+)/.exec(inline.inlineData.mimeType || '');
       goodTts = [model, shape, voice];
       const buf = wav(Buffer.from(inline.inlineData.data, 'base64'), m ? +m[1] : 24000);
-      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' });
+      res.writeHead(200, {
+        'Content-Type': 'audio/wav',
+        'Cache-Control': 'no-store',
+        'X-Gikoh-Voice': voice
+      });
       return res.end(buf);
     } catch {}
   }
