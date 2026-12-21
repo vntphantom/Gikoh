@@ -195,23 +195,52 @@ function buildImagePrompt(prompt) {
   return { prompt, seed, url: `/api/image?prompt=${encodeURIComponent(prompt)}&seed=${seed}` };
 }
 
+function fallbackSvg(label) {
+  const safe = String(label || 'Görsel şu an alınamadı').replace(/[<>&"]/g, '').slice(0, 90);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#221b3d"/><stop offset="100%" stop-color="#3a2d6b"/>
+    </linearGradient></defs>
+    <rect width="1024" height="1024" fill="url(#g)"/>
+    <text x="512" y="485" fill="#f3efff" font-family="system-ui,sans-serif" font-size="38" font-weight="700" text-anchor="middle">Gikoh Görsel Servisi</text>
+    <text x="512" y="545" fill="#c8bfff" font-family="system-ui,sans-serif" font-size="24" text-anchor="middle">${safe}</text>
+  </svg>`;
+  return Buffer.from(svg, 'utf8');
+}
+
+const imageCache = new Map();
+
 async function proxyImage(req, res, parsedUrl) {
   const prompt = String(parsedUrl.searchParams.get('prompt') || '').trim().slice(0, 500);
   const seed = Number(parsedUrl.searchParams.get('seed')) || Math.floor(Math.random() * 1e9);
   if (!prompt) return reply(res, 400, { code: 'bad_request' });
 
+  const key = `${seed}:${prompt}`;
+  const cached = imageCache.get(key);
+  if (cached && Date.now() - cached.at < 3600000) {
+    res.writeHead(200, { 'Content-Type': cached.ct, 'Cache-Control': 'public, max-age=86400' });
+    return res.end(cached.buf);
+  }
+
   const upstream = `${IMAGE_BASE}/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`;
   try {
-    const r = await fetch(upstream, { signal: AbortSignal.timeout(25000) });
-    if (!r.ok) return reply(res, 502, { code: 'image_failed' });
-    const ct = r.headers.get('content-type') || 'image/jpeg';
-    if (!ct.startsWith('image/')) return reply(res, 502, { code: 'image_failed' });
+    const r = await fetch(upstream, { signal: AbortSignal.timeout(35000) });
+    const ct = r.headers.get('content-type') || '';
+    if (!r.ok || !ct.startsWith('image/')) {
+      const svg = fallbackSvg('Servis yanıt vermedi, tekrar dene');
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(svg);
+    }
     const buf = Buffer.from(await r.arrayBuffer());
+    if (imageCache.size > 40) imageCache.delete(imageCache.keys().next().value);
+    imageCache.set(key, { ct, buf, at: Date.now() });
     res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' });
     res.end(buf);
   } catch (e) {
     console.error('Görsel proxy hatası:', e);
-    reply(res, 502, { code: 'image_failed' });
+    const svg = fallbackSvg('Zaman aşımı veya ağ hatası');
+    res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(svg);
   }
 }
 
