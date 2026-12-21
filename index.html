@@ -827,6 +827,42 @@ renderAll();
     return res;
   };
 })();
+</script> <script>
+(function () {
+  if (window.__gikohVoiceLock) return;
+  window.__gikohVoiceLock = true;
+
+  // 1. Tarayıcı içi erkek/sistem TTS fallback'ini kilitle
+  if (window.speechSynthesis) {
+    try {
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak = function () {};
+    } catch {}
+  }
+
+  // 2. /api/tts isteklerine kadın ses (Aoede) zorlaması ekle
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    let nextInit = init;
+
+    if (url.includes('/api/tts') && init && typeof init.body === 'string') {
+      try {
+        const body = JSON.parse(init.body);
+        body.voice = 'Aoede';
+        nextInit = Object.assign({}, init, { body: JSON.stringify(body) });
+      } catch {}
+    }
+
+    const res = await origFetch(input, nextInit);
+    if (url.includes('/api/tts')) {
+      const usedVoice = res.headers.get('X-Gikoh-Voice');
+      if (usedVoice) console.log('[Gikoh TTS]', res.status, usedVoice);
+      if (!res.ok) console.warn('[Gikoh TTS] /api/tts yanıt vermedi:', res.status);
+    }
+    return res;
+  };
+})();
 </script>
 </body>
 </html>
