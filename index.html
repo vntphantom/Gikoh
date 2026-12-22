@@ -99,6 +99,26 @@ textarea{min-width:0}
 .cam .row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
 .cam button{border:0;border-radius:16px;padding:12px 20px;font-size:15px;font-weight:600;cursor:pointer;background:#fff;color:var(--text)}
 .cam button.shot{background:linear-gradient(135deg,#a78bfa,#8fc9f8);color:#fff}
+.auth{display:none;position:fixed;inset:0;z-index:100;align-items:center;justify-content:center;padding:20px;overflow:auto;background:linear-gradient(160deg,#faf8ff 0%,#f1f7ff 55%,#fff7fb 100%)}
+.auth.open{display:flex}
+.auth .card{width:min(420px,100%);background:#fff;border:1px solid var(--border);border-radius:28px;padding:28px 24px;text-align:center;box-shadow:0 20px 50px rgba(139,108,246,.18)}
+.auth .logo{width:92px;height:92px;border-radius:26px;margin-bottom:6px}
+.auth h2{margin:6px 0 16px;font-size:22px}
+.auth .tabs{display:flex;gap:6px;background:#f4f0ff;border-radius:16px;padding:4px;margin-bottom:16px}
+.auth .tabs button{flex:1;border:0;background:none;border-radius:12px;padding:10px;font-size:15px;font-weight:600;color:var(--muted);cursor:pointer}
+.auth .tabs button.on{background:#fff;color:var(--text);box-shadow:0 2px 8px rgba(139,108,246,.15)}
+.auth form{display:flex;flex-direction:column;gap:10px;margin:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none}
+.auth input{width:100%;border:1px solid var(--border);border-radius:14px;padding:13px 14px;font-size:16px;background:#fff;color:var(--text);outline:none}
+.auth input:focus{border-color:var(--accent)}
+.auth .big{padding:14px;border-radius:16px;font-size:16px;margin-top:4px}
+.aerr{color:var(--danger);font-size:14px;min-height:18px;text-align:left}
+.fine{color:var(--muted);font-size:12px;margin:14px 0 0;line-height:1.5}
+.loadtxt{display:none;color:var(--muted);margin:10px 0 4px}
+.auth.loading .tabs,.auth.loading form,.auth.loading .fine{display:none}
+.auth.loading .loadtxt{display:block}
+.who{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;font-size:14px}
+.who span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.who .clear{padding:6px 10px;white-space:nowrap}
 @media (max-width:859px){
   .attach{margin:0 12px 8px}
   .sidebar{position:fixed;z-index:30;top:0;bottom:0;left:0;max-width:86vw;padding-top:calc(18px + env(safe-area-inset-top,0px));padding-bottom:calc(14px + env(safe-area-inset-bottom,0px));transform:translateX(-102%);transition:transform .25s ease;background:#fff}
@@ -126,6 +146,7 @@ textarea{min-width:0}
     <div class="lbl">SOHBETLERİN</div>
     <div id="list"></div>
     <div class="sfoot">
+      <div class="who" id="who" style="display:none"><span id="whoName"></span><button class="clear" id="logout" type="button">Çıkış yap</button></div>
       <button class="clear" id="clearAll" type="button">Tüm sohbetleri sil</button>
       <div class="note">Sohbetler yalnızca bu tarayıcıda saklanır.</div>
     </div>
@@ -159,6 +180,22 @@ textarea{min-width:0}
     </div>
   </div>
 </div>
+<div class="auth open loading" id="auth">
+  <div class="card">
+    <img class="logo" id="authLogo" alt="Gikoh">
+    <h2>Gikoh’a hoş geldin</h2>
+    <p class="loadtxt">Gikoh uyanıyor… 😴 (ilk açılış biraz sürebilir)</p>
+    <div class="tabs"><button type="button" id="tabLogin" class="on">Giriş yap</button><button type="button" id="tabReg">Kayıt ol</button></div>
+    <form id="authForm">
+      <input id="aEmail" type="email" placeholder="E-posta" autocomplete="email" required>
+      <input id="aName" type="text" placeholder="Kullanıcı adın (Gikoh sana böyle seslenecek)" autocomplete="nickname" maxlength="24" style="display:none">
+      <input id="aPass" type="password" placeholder="Şifre (en az 8 karakter)" autocomplete="current-password" minlength="8" maxlength="128" required>
+      <div class="aerr" id="aErr"></div>
+      <button class="send big" id="aGo" type="submit">Giriş yap</button>
+    </form>
+    <p class="fine">Şifren şifrelenerek saklanır, kimse göremez. E-posta adresin sadece giriş için kullanılır.</p>
+  </div>
+</div>
 <div class="cam" id="cam">
   <video id="camVid" autoplay playsinline muted></video>
   <div class="row"><button type="button" class="shot" id="camShot">📸 Fotoğraf çek</button><button type="button" id="camFlip">🔄 Kamerayı çevir</button><button type="button" id="camClose">Kapat</button></div>
@@ -171,7 +208,7 @@ const $ = id => document.getElementById(id);
 const log = $('log'), inp = $('inp'), btn = $('btn'), chipsEl = $('chips'), list = $('list'), q = $('q'), heroT = $('heroT');
 $('sblogo').src = $('hlogo').src;
 
-const KEY = 'gikoh:chats:v1';
+let KEY = 'gikoh:chats:v1';
 let state = { chats: [], cur: null };
 let busy = false;
 let renamingId = null, pendingDel = null, pendingAll = false, delTimer = null;
@@ -242,7 +279,9 @@ function renderChat(){
   log.replaceChildren();
   const c = cur();
   if (!c.messages.length) {
-    log.appendChild(heroT.content.cloneNode(true));
+    const hc = heroT.content.cloneNode(true);
+    if (currentUser) hc.querySelector('h2').textContent = 'Selam ' + currentUser.username + ', ben Gikoh!';
+    log.appendChild(hc);
     chipsEl.style.display = 'flex';
   } else {
     chipsEl.style.display = 'none';
@@ -416,6 +455,7 @@ async function send(text, fromVoice){
     save(); renderList();
     out.remove();
     if (err && err.code === 'no_key') note('Sunucuda API anahtarı ayarlı değil. README dosyasındaki adımlara bak.');
+    else if (err && err.code === 'auth_required') { note('Oturumun kapanmış, tekrar giriş yap.'); showAuth('Oturumun kapandı, lütfen tekrar giriş yap.'); }
     else if (err && err.code === 'too_big') note('Fotoğraf çok büyük, daha küçük bir tane dene.');
     else if (err && err.code === 'rate_limited') note('Biraz hızlı gittik, bir dakika bekleyip tekrar dene.');
     else note('Bir şeyler ters gitti, tekrar dener misin?');
@@ -629,9 +669,98 @@ $('spk').onclick = () => {
 };
 setSpkUI(); setMicUI();
 
-load(); ensureCur();
-if (window.innerWidth >= 860) document.body.classList.add('sb-open');
-renderAll();
+// ---- Hesap (giriş / kayıt)
+let currentUser = null, authMode = 'login';
+const authEl = $('auth');
+$('authLogo').src = $('hlogo').src;
+const AUTH_MSG = {
+  bad_email: 'E-posta adresi geçersiz görünüyor.',
+  bad_username: 'Kullanıcı adı 2-24 karakter olmalı. Harf, rakam, boşluk, _ . - kullanabilirsin.',
+  bad_password: 'Şifre en az 8 karakter olmalı.',
+  email_taken: 'Bu e-posta ile zaten bir hesap var. Giriş yapmayı dene.',
+  bad_credentials: 'E-posta ya da şifre hatalı.',
+  too_many: 'Çok fazla hatalı deneme. 10 dakika sonra tekrar dene.',
+  rate_limited: 'Biraz hızlı gittik, bir dakika bekleyip tekrar dene.',
+  db_error: 'Sunucu veritabanına bağlanamadı, biraz sonra tekrar dene.',
+  auth_off: 'Hesap sistemi şu an kapalı.',
+  forbidden: 'İstek reddedildi, sayfayı yenileyip tekrar dene.'
+};
+function setAuthMode(m){
+  authMode = m;
+  $('tabLogin').classList.toggle('on', m === 'login');
+  $('tabReg').classList.toggle('on', m === 'reg');
+  $('aName').style.display = m === 'reg' ? 'block' : 'none';
+  $('aPass').autocomplete = m === 'reg' ? 'new-password' : 'current-password';
+  $('aGo').textContent = m === 'reg' ? 'Kayıt ol' : 'Giriş yap';
+  $('aErr').textContent = '';
+}
+function showAuth(msg){
+  stopVoice();
+  authEl.classList.remove('loading'); authEl.classList.add('open');
+  if (msg) $('aErr').textContent = msg;
+}
+$('tabLogin').onclick = () => setAuthMode('login');
+$('tabReg').onclick = () => setAuthMode('reg');
+$('authForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const go = $('aGo');
+  const email = $('aEmail').value.trim(), username = $('aName').value.trim(), password = $('aPass').value;
+  go.disabled = true; go.textContent = 'Bekle…'; $('aErr').textContent = '';
+  try {
+    const r = await fetch(authMode === 'reg' ? '/api/register' : '/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(authMode === 'reg' ? { email, username, password } : { email, password })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.user) { $('aErr').textContent = AUTH_MSG[d.code] || 'Bir şeyler ters gitti, tekrar dene.'; return; }
+    $('aPass').value = '';
+    authEl.classList.remove('open');
+    boot(d.user);
+  } catch (err) {
+    $('aErr').textContent = 'Sunucuya ulaşılamadı, internetini kontrol et.';
+  } finally {
+    go.disabled = false; go.textContent = authMode === 'reg' ? 'Kayıt ol' : 'Giriş yap';
+  }
+});
+function updateUserUI(){
+  const w = $('who');
+  if (currentUser) { w.style.display = 'flex'; $('whoName').textContent = '👤 ' + currentUser.username; }
+  else w.style.display = 'none';
+}
+$('logout').onclick = async () => {
+  stopVoice();
+  try { await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (e) {}
+  location.reload();
+};
+function boot(user){
+  currentUser = user;
+  if (user) {
+    KEY = 'gikoh:chats:v1:' + user.id;
+    try { // hesapsız dönemin sohbetlerini ilk hesaba taşı
+      if (!localStorage.getItem(KEY)) {
+        const old = localStorage.getItem('gikoh:chats:v1');
+        if (old) { localStorage.setItem(KEY, old); localStorage.removeItem('gikoh:chats:v1'); }
+      }
+    } catch (e) {}
+  }
+  state = { chats: [], cur: null };
+  clearAttachment();
+  load(); ensureCur();
+  if (window.innerWidth >= 860) document.body.classList.add('sb-open');
+  renderAll();
+  updateUserUI();
+}
+setAuthMode('login');
+(async () => {
+  let me = null;
+  try {
+    const r = await fetch('/api/me');
+    me = await r.json().catch(() => ({}));
+  } catch (e) { me = null; }
+  if (me && me.user) { authEl.classList.remove('open'); boot(me.user); }
+  else if (me && me.guest) { authEl.classList.remove('open'); boot(null); }
+  else showAuth(me === null ? 'Sunucuya ulaşılamadı, biraz sonra sayfayı yenile.' : '');
+})();
 </script>
 </body>
 </html>
