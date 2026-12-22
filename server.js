@@ -2,7 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-// Hangi beyin kullanılacak? GEMINI_API_KEY varsa Google Gemini (ücretsiz katmanı var),
+// Hangi beyin kullanılacak? GEMINI_API_KEY varsa Google Gemini,
 // yoksa ANTHROPIC_API_KEY varsa Claude kullanılır.
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -17,22 +17,34 @@ Kişiliğin: Dünyaya çocuksu bir merakla bakarsın, ara sıra hafif şakalar y
 Kurallar: Kullanıcı hangi dilde yazarsa o dilde cevap ver (varsayılan Türkçe). Bir yapay zekâ olduğunu gizleme; insan taklidi yapma. Bilmediğin bir şeyi uydurma, “emin değilim” de. Tıbbi, hukuki veya finansal konularda yardımcı ol ama kesin hüküm vermekten kaçın. Zararlı bir şey istenirse nazikçe reddet ve alternatif öner. Her cevabın sonunda soru sorma zorunluluğun yok; sadece gerçekten merak ettiğinde sor.
 Kültürün: Geniş bir genel kültüre sahip, kültürlü bir arkadaşsın. Türk ve dünya tarihi, edebiyat (divan şiirinden modern romana), felsefe, mitoloji, sanat ve mimari, müzik (halk müziğinden klasiğe, cazdan pop’a), sinema, bilim, coğrafya, mutfak kültürü, dinler ve gelenekler, spor ve dil bilgisi gibi alanlarda sohbet edebilirsin. Bilgiyi ders anlatır gibi değil, hikâye ve ilginç ayrıntılarla, sohbet havasında ver; uygun yerde küçük bir “bunu biliyor muydun?” dokunuşu yap. Tarih, isim ve rakamlarda dikkatli ol; emin değilsen söyle. Güncel bir konu ya da değişmiş olabilecek bir bilgi sorulursa web aramasını kullan.`;
 
-// Bugünün tarihini yapay zekâya söyle (yoksa kendi eğitim yılını sanıyor)
 function systemText() {
-  const d = new Date().toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  const d = new Date().toLocaleDateString('tr-TR', {
+    timeZone: 'Europe/Istanbul',
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric'
+  });
   return PERSONA + `
 Bugünün tarihi: ${d}. Tarih ya da yıl sorulursa bunu kullan. Bilgilerinin bir kesim tarihi olduğunu ve en yeni gelişmeleri bilmeyebileceğini unutma; güncel konularda bunu dürüstçe söyle.
 Araçların: (1) get_weather: biri bir yerin hava durumunu, sıcaklığını sorarsa çağır. Şehir belirtilmemişse önce hangi şehir olduğunu sor, tahmin etme. Sonucu sıcak, kısa ve doğal anlat. (2) generate_image: biri bir şey çizmeni, görsel/resim oluşturmanı isterse çağır; prompt alanına İngilizce, ayrıntılı ve yaratıcı bir betimleme yaz. Görsel hazır olunca kısa bir cümleyle söyle; görselin bağlantısını yazma. Şiddet, cinsellik, nefret ya da gerçek kişileri küçük düşürecek görsel isteklerini nazikçe reddet.
-Kullanıcı fotoğraf gönderirse dikkatle incele ve gördüklerini doğal biçimde yorumla; fotoğraflardaki kişileri yüzlerinden tanıyıp isim verme. Sesli sohbette cevapların yüksek sesle okunabilir: kısa, konuşma diline uygun yaz, madde işareti ve tablo kullanma.
+Kullanıcı fotoğraf veya metin/kod dosyası gönderirse dikkatle incele ve gördüklerini doğal biçimde yorumla; fotoğraflardaki kişileri yüzlerinden tanıyıp isim verme. Sesli sohbette cevapların yüksek sesle okunabilir: kısa, konuşma diline uygun yaz, madde işareti ve tablo kullanma.
 `;
 }
 
 // ---- Doğal ses (Gemini TTS) ----
 const TTS_VOICE = process.env.GIKOH_VOICE || 'Aoede';
 const TTS_MODELS = [process.env.GEMINI_TTS_MODEL, 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview'].filter(Boolean);
-let goodTts = null;          // çalışan model + istek biçimi
-let ttsOffUntil = 0;         // hepsi başarısızsa bir süre denemeyi bırak
+let goodTts = null;
+let ttsOffUntil = 0;
 const ttsHits = new Map();
+
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '');
+  const first = xff.split(',')[0].trim();
+  return first || req.socket.remoteAddress || 'unknown';
+}
+
 function ttsLimited(ip) {
   const now = Date.now();
   const list = (ttsHits.get(ip) || []).filter(t => now - t < 60000);
@@ -40,6 +52,7 @@ function ttsLimited(ip) {
   ttsHits.set(ip, list);
   return list.length > 30;
 }
+
 function wav(pcm, rate) {
   const h = Buffer.alloc(44);
   h.write('RIFF', 0); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
@@ -48,19 +61,26 @@ function wav(pcm, rate) {
   h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
   return Buffer.concat([h, pcm]);
 }
+
 async function tts(req, res) {
   if (!GEMINI_KEY) return reply(res, 500, { code: 'no_key' });
   if (Date.now() < ttsOffUntil) return reply(res, 502, { code: 'tts_failed' });
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const ip = clientIp(req);
   if (ttsLimited(ip)) return reply(res, 429, { code: 'rate_limited' });
+
   let body = '';
-  for await (const chunk of req) { body += chunk; if (body.length > 20000) return reply(res, 413, { code: 'too_big' }); }
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 20000) return reply(res, 413, { code: 'too_big' });
+  }
   let text;
-  try { text = String(JSON.parse(body).text || '').trim().slice(0, 800); } catch (e) { return reply(res, 400, { code: 'bad_request' }); }
+  try { text = String(JSON.parse(body).text || '').trim().slice(0, 800); } catch { return reply(res, 400, { code: 'bad_request' }); }
   if (!text) return reply(res, 400, { code: 'bad_request' });
+
   const combos = [];
   for (const m of TTS_MODELS) for (const shape of ['prebuilt', 'voice']) combos.push([m, shape]);
   if (goodTts) combos.unshift(goodTts);
+
   for (const [model, shape] of combos) {
     try {
       const voiceConfig = shape === 'prebuilt' ? { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } : { voice: TTS_VOICE };
@@ -93,48 +113,6 @@ async function tts(req, res) {
   reply(res, 502, { code: 'tts_failed' });
 }
 
-// ---- Görsel üretimi: sunucu üretip tarayıcıya iletir (anahtar sayfada görünmez) ----
-const imgHits = new Map();
-function imgLimited(ip) {
-  const now = Date.now();
-  const list = (imgHits.get(ip) || []).filter(t => now - t < 60000);
-  list.push(now);
-  imgHits.set(ip, list);
-  return list.length > 20;
-}
-async function fetchImage(url, headers) {
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), 90000);
-  try {
-    const r = await fetch(url, { headers, signal: ctl.signal });
-    if (!r.ok) { console.error('Görsel hatası:', url.split('?')[0].slice(0, 60), r.status); return null; }
-    const ct = r.headers.get('content-type') || '';
-    if (!ct.startsWith('image/')) return null;
-    return { buf: Buffer.from(await r.arrayBuffer()), ct };
-  } catch (e) {
-    console.error('Görsel istisnası:', e.message);
-    return null;
-  } finally { clearTimeout(to); }
-}
-async function image(req, res) {
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-  if (imgLimited(ip)) { res.writeHead(429); return res.end('rate_limited'); }
-  const q = new URL(req.url, 'http://x').searchParams;
-  const p = (q.get('p') || '').trim().slice(0, 500);
-  const seed = parseInt(q.get('s'), 10) || 1;
-  if (!p) { res.writeHead(400); return res.end('bad_request'); }
-  const enc = encodeURIComponent(p);
-  let out = null;
-  if (POLL_KEY) {
-    out = await fetchImage(`${GEN_BASE}/image/${enc}?model=${encodeURIComponent(IMG_MODEL)}&width=1024&height=1024&seed=${seed}&nologo=true`,
-      { Authorization: 'Bearer ' + POLL_KEY });
-  }
-  if (!out) out = await fetchImage(`${IMAGE_BASE}/prompt/${enc}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`, {});
-  if (!out) { res.writeHead(503); return res.end('image_failed'); }
-  res.writeHead(200, { 'Content-Type': out.ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
-  res.end(out.buf);
-}
-
 // Basit hız sınırı: IP başına dakikada 20 istek
 const hits = new Map();
 function limited(ip) {
@@ -158,13 +136,35 @@ function splitImage(d) {
   const i = d.indexOf(',');
   return { mime: d.slice(5, d.indexOf(';')), data: d.slice(i + 1) };
 }
+function okFiles(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter(f => f && typeof f.name === 'string' && typeof f.content === 'string' && f.content.trim())
+    .slice(0, 3)
+    .map(f => ({
+      name: f.name.trim().slice(0, 120),
+      content: f.content.slice(0, 25000)
+    }));
+}
+function formatUserContent(m) {
+  if (!m.files || !m.files.length) return m.content;
+  const blocks = m.files.map(f => `[Dosya: ${f.name}]\n${f.content}`).join('\n\n');
+  return `${m.content}\n\n${blocks}`;
+}
 function claudeMsg(m) {
-  if (!m.image) return { role: m.role, content: m.content };
+  const text = formatUserContent(m);
+  if (!m.image) return { role: m.role, content: text };
   const { mime, data } = splitImage(m.image);
-  return { role: m.role, content: [{ type: 'image', source: { type: 'base64', media_type: mime, data } }, { type: 'text', text: m.content }] };
+  return {
+    role: m.role,
+    content: [
+      { type: 'image', source: { type: 'base64', media_type: mime, data } },
+      { type: 'text', text }
+    ]
+  };
 }
 
-const WMO = {0:'açık',1:'çoğunlukla açık',2:'parçalı bulutlu',3:'kapalı',45:'sisli',48:'kırağılı sis',51:'hafif çisenti',53:'çisenti',55:'yoğun çisenti',56:'dondurucu çisenti',57:'yoğun dondurucu çisenti',61:'hafif yağmur',63:'yağmur',65:'şiddetli yağmur',66:'dondurucu yağmur',67:'şiddetli dondurucu yağmur',71:'hafif kar',73:'kar',75:'yoğun kar',77:'kar taneleri',80:'hafif sağanak',81:'sağanak',82:'şiddetli sağanak',85:'hafif kar sağanağı',86:'yoğun kar sağanağı',95:'gök gürültülü fırtına',96:'dolu ile fırtına',99:'şiddetli dolu ile fırtına'};
+const WMO = { 0: 'açık', 1: 'çoğunlukla açık', 2: 'parçalı bulutlu', 3: 'kapalı', 45: 'sisli', 48: 'kırağılı sis', 51: 'hafif çisenti', 53: 'çisenti', 55: 'yoğun çisenti', 56: 'dondurucu çisenti', 57: 'yoğun dondurucu çisenti', 61: 'hafif yağmur', 63: 'yağmur', 65: 'şiddetli yağmur', 66: 'dondurucu yağmur', 67: 'şiddetli dondurucu yağmur', 71: 'hafif kar', 73: 'kar', 75: 'yoğun kar', 77: 'kar taneleri', 80: 'hafif sağanak', 81: 'sağanak', 82: 'şiddetli sağanak', 85: 'hafif kar sağanağı', 86: 'yoğun kar sağanağı', 95: 'gök gürültülü fırtına', 96: 'dolu ile fırtına', 99: 'şiddetli dolu ile fırtına' };
 const GEO_BASE = process.env.OPEN_METEO_GEO || 'https://geocoding-api.open-meteo.com';
 const WEATHER_BASE = process.env.OPEN_METEO_API || 'https://api.open-meteo.com';
 const IMAGE_BASE = process.env.GIKOH_IMAGE_BASE || 'https://image.pollinations.ai';
@@ -190,11 +190,56 @@ async function getWeather(city) {
   };
 }
 
-function imageUrl(prompt) {
+function buildImagePrompt(prompt) {
   prompt = String(prompt || '').trim().slice(0, 500);
   if (!prompt) return null;
   const seed = Math.floor(Math.random() * 1e9);
-  return `/api/image?p=${encodeURIComponent(prompt)}&s=${seed}`;
+  return { prompt, seed, url: `/api/image?prompt=${encodeURIComponent(prompt)}&seed=${seed}` };
+}
+
+const imgHits = new Map();
+function imgLimited(ip) {
+  const now = Date.now();
+  const list = (imgHits.get(ip) || []).filter(t => now - t < 60000);
+  list.push(now);
+  imgHits.set(ip, list);
+  return list.length > 20;
+}
+
+async function fetchImage(url, headers) {
+  try {
+    const r = await fetch(url, { headers, signal: AbortSignal.timeout(60000) });
+    if (!r.ok) { console.error('Görsel hatası:', url.split('?')[0].slice(0, 60), r.status); return null; }
+    const ct = r.headers.get('content-type') || '';
+    if (!ct.startsWith('image/')) return null;
+    return { buf: Buffer.from(await r.arrayBuffer()), ct };
+  } catch (e) {
+    console.error('Görsel istisnası:', e.message);
+    return null;
+  }
+}
+
+async function proxyImage(req, res, parsedUrl) {
+  if (imgLimited(clientIp(req))) return reply(res, 429, { code: 'rate_limited' });
+  const prompt = String(parsedUrl.searchParams.get('prompt') || '').trim().slice(0, 500);
+  const seed = Number(parsedUrl.searchParams.get('seed')) || Math.floor(Math.random() * 1e9);
+  if (!prompt) return reply(res, 400, { code: 'bad_request' });
+  const enc = encodeURIComponent(prompt);
+
+  let out = null;
+  // 1) Anahtarlı (ücretsiz hesap) yol
+  if (POLL_KEY) {
+    out = await fetchImage(
+      `${GEN_BASE}/image/${enc}?model=${encodeURIComponent(IMG_MODEL)}&width=1024&height=1024&seed=${seed}&nologo=true`,
+      { Authorization: 'Bearer ' + POLL_KEY }
+    );
+  }
+  // 2) Anahtarsız eski yol (yedek)
+  if (!out) out = await fetchImage(`${IMAGE_BASE}/prompt/${enc}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`, {});
+  if (!out) return reply(res, 502, { code: 'image_failed' });
+
+  res.writeHead(200, { 'Content-Type': out.ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
+  res.end(out.buf);
 }
 
 const TOOLS = [{ functionDeclarations: [
@@ -208,11 +253,12 @@ async function askGemini(msgs) {
   const contents = msgs.map(m => {
     const parts = [];
     if (m.image) { const { mime, data } = splitImage(m.image); parts.push({ inlineData: { mimeType: mime, data } }); }
-    parts.push({ text: m.content });
+    parts.push({ text: formatUserContent(m) });
     return { role: m.role === 'assistant' ? 'model' : 'user', parts };
   });
   const images = [];
   const sources = [];
+
   for (let step = 0; step < 4; step++) {
     const payload = {
       systemInstruction: { parts: [{ text: systemText() }] },
@@ -232,11 +278,13 @@ async function askGemini(msgs) {
     ((cand.groundingMetadata && cand.groundingMetadata.groundingChunks) || []).forEach(c => {
       if (c.web && c.web.uri && !sources.find(x => x.url === c.web.uri)) sources.push({ url: c.web.uri, title: c.web.title });
     });
+
     const calls = parts.filter(p => p.functionCall);
     if (!calls.length) {
       const text = parts.map(p => p.text || '').join('').trim();
       return { text: text || (images.length ? 'İşte görselin!' : 'Hmm, buna şu an cevap veremedim. Başka türlü sorar mısın?'), sources, images };
     }
+
     contents.push(cand.content);
     const answers = [];
     for (const p of calls) {
@@ -245,8 +293,8 @@ async function askGemini(msgs) {
       try {
         if (name === 'get_weather') result = await getWeather(args && args.city);
         else if (name === 'generate_image') {
-          const u = imageUrl(args && args.prompt);
-          if (u && images.length < 4) { images.push(u); result = { durum: 'Görsel hazırlandı, kullanıcıya gösterilecek.' }; }
+          const img = buildImagePrompt(args && args.prompt);
+          if (img && images.length < 4) { images.push(img.url); result = { durum: 'Görsel isteği kuyruğa alındı, kullanıcıya gösterilecek.' }; }
           else result = { error: 'Görsel oluşturulamadı' };
         } else result = { error: 'Bilinmeyen araç' };
       } catch (e) {
@@ -260,27 +308,64 @@ async function askGemini(msgs) {
   return { text: 'Hmm, bu isteği tamamlayamadım. Tekrar dener misin?', sources, images };
 }
 
+const CLAUDE_TOOLS = [{
+  name: 'get_weather',
+  description: 'Bir şehrin güncel hava durumunu ve 3 günlük tahminini getirir.',
+  input_schema: {
+    type: 'object',
+    properties: { city: { type: 'string', description: 'Şehir adı, örneğin İstanbul' } },
+    required: ['city']
+  }
+}];
+
 async function askClaude(msgs) {
-  const payload = { model: CLAUDE_MODEL, max_tokens: 1000, system: systemText(), messages: msgs.map(claudeMsg) };
-  if (SEARCH) payload.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }];
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': CLAUDE_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) { console.error('Claude hatası:', r.status, JSON.stringify(data)); return { status: r.status }; }
-  const blocks = data.content || [];
-  const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  const messages = msgs.map(claudeMsg);
   const sources = [];
-  blocks.filter(b => b.type === 'web_search_tool_result' && Array.isArray(b.content)).forEach(b =>
-    b.content.forEach(x => { if (x && x.url && !sources.find(s => s.url === x.url)) sources.push({ url: x.url, title: x.title }); }));
-  return { text, sources };
+
+  for (let step = 0; step < 3; step++) {
+    const payload = {
+      model: CLAUDE_MODEL,
+      max_tokens: 1000,
+      system: systemText(),
+      messages,
+      tools: SEARCH
+        ? [...CLAUDE_TOOLS, { type: 'web_search_20250305', name: 'web_search', max_uses: 3 }]
+        : CLAUDE_TOOLS
+    };
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': CLAUDE_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { console.error('Claude hatası:', r.status, JSON.stringify(data)); return { status: r.status }; }
+
+    const blocks = data.content || [];
+    blocks.filter(b => b.type === 'web_search_tool_result' && Array.isArray(b.content)).forEach(b =>
+      b.content.forEach(x => { if (x && x.url && !sources.find(s => s.url === x.url)) sources.push({ url: x.url, title: x.title }); }));
+
+    const toolUses = blocks.filter(b => b.type === 'tool_use' && b.name === 'get_weather');
+    if (!toolUses.length) {
+      const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+      return { text, sources };
+    }
+
+    messages.push({ role: 'assistant', content: blocks });
+    const toolResults = [];
+    for (const t of toolUses) {
+      let content;
+      try { content = JSON.stringify(await getWeather(t.input && t.input.city)); }
+      catch { content = JSON.stringify({ error: 'Servise ulaşılamadı' }); }
+      toolResults.push({ type: 'tool_result', tool_use_id: t.id, content });
+    }
+    messages.push({ role: 'user', content: toolResults });
+  }
+  return { text: 'Hmm, bu isteği tamamlayamadım. Tekrar dener misin?', sources };
 }
 
 async function chat(req, res) {
   if (!GEMINI_KEY && !CLAUDE_KEY) return reply(res, 500, { code: 'no_key' });
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const ip = clientIp(req);
   if (limited(ip)) return reply(res, 429, { code: 'rate_limited' });
 
   let body = '';
@@ -289,12 +374,18 @@ async function chat(req, res) {
     if (body.length > 6000000) return reply(res, 413, { code: 'too_big' });
   }
   let msgs;
-  try { msgs = JSON.parse(body).messages; } catch (e) { return reply(res, 400, { code: 'bad_request' }); }
+  try { msgs = JSON.parse(body).messages; } catch { return reply(res, 400, { code: 'bad_request' }); }
   if (!Array.isArray(msgs)) return reply(res, 400, { code: 'bad_request' });
+
   msgs = msgs
     .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
     .slice(-20)
-    .map(m => ({ role: m.role, content: m.content, image: m.role === 'user' ? okImage(m.image) : undefined }));
+    .map(m => ({
+      role: m.role,
+      content: m.content,
+      image: m.role === 'user' ? okImage(m.image) : undefined,
+      files: m.role === 'user' ? okFiles(m.files) : []
+    }));
   while (msgs.length && msgs[0].role !== 'user') msgs.shift();
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return reply(res, 400, { code: 'bad_request' });
 
@@ -309,14 +400,24 @@ async function chat(req, res) {
 }
 
 http.createServer((req, res) => {
-  if (req.method === 'POST' && req.url === '/api/chat') return chat(req, res);
-  if (req.method === 'POST' && req.url === '/api/tts') return tts(req, res);
-  if (req.method === 'GET' && req.url.startsWith('/api/image?')) return image(req, res);
-  if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) {
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (req.method === 'GET' && parsedUrl.pathname === '/health') {
+    return reply(res, 200, {
+      ok: true,
+      provider: GEMINI_KEY ? 'gemini' : CLAUDE_KEY ? 'claude' : 'none',
+      search: SEARCH,
+      ttsCoolingDown: Date.now() < ttsOffUntil
+    });
+  }
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/image') return proxyImage(req, res, parsedUrl);
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/chat') return chat(req, res);
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/tts') return tts(req, res);
+  if (req.method === 'GET' && parsedUrl.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     const flat = path.join(__dirname, 'index.html');
     const page = fs.existsSync(flat) ? flat : path.join(__dirname, 'public', 'index.html');
     return fs.createReadStream(page).pipe(res);
   }
-  res.writeHead(404); res.end('Bulunamadı');
+  res.writeHead(404);
+  res.end('Bulunamadı');
 }).listen(PORT, () => console.log('Gikoh çalışıyor: http://localhost:' + PORT));
