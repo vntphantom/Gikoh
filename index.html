@@ -186,7 +186,7 @@ function load(){
           messages: c.messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
           .map(m => ({ role: m.role, content: m.content,
             thumb: (typeof m.thumb === 'string' && m.thumb.startsWith('data:image/jpeg')) ? m.thumb : undefined,
-            images: Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('https://image.pollinations.ai/')) : undefined })) }));
+            images: Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('/api/image?')) : undefined })) }));
       state.cur = s.cur;
     }
   } catch (e) {}
@@ -222,9 +222,17 @@ function addImages(urls){
     ph.className = 'ph'; ph.textContent = 'Gikoh çiziyor… biraz sürebilir 🎨';
     const img = document.createElement('img');
     img.alt = 'Gikoh’un oluşturduğu görsel'; img.style.display = 'none';
+    let tries = 0;
+    const load = () => { img.src = tries ? u + '&r=' + Date.now() : u; };
     img.onload = () => { ph.remove(); img.style.display = 'block'; log.scrollTop = log.scrollHeight; };
-    img.onerror = () => { ph.textContent = 'Görsel şu an oluşturulamadı. Biraz sonra tekrar dene.'; };
-    img.src = u;
+    img.onerror = () => {
+      ph.textContent = 'Görsel şu an oluşturulamadı. Görsel hakkı dolmuş ya da servis meşgul olabilir. ';
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'chip'; b.textContent = 'Tekrar dene';
+      b.onclick = () => { tries++; ph.textContent = 'Gikoh çiziyor… biraz sürebilir 🎨'; load(); };
+      ph.appendChild(b);
+    };
+    load();
     box.appendChild(ph); box.appendChild(img);
     log.appendChild(box); log.scrollTop = log.scrollHeight;
   });
@@ -397,7 +405,7 @@ async function send(text, fromVoice){
       });
       if (n) { log.appendChild(s); log.scrollTop = log.scrollHeight; }
     }
-    const imgs = Array.isArray(res.images) ? res.images.filter(u => typeof u === 'string' && u.startsWith('https://image.pollinations.ai/')) : [];
+    const imgs = Array.isArray(res.images) ? res.images.filter(u => typeof u === 'string' && u.startsWith('/api/image?')) : [];
     if (imgs.length) addImages(imgs);
     c.messages.push({ role: 'assistant', content: final, images: imgs.length ? imgs : undefined });
     c.ts = Date.now(); save(); renderList();
