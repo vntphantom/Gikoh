@@ -93,6 +93,48 @@ async function tts(req, res) {
   reply(res, 502, { code: 'tts_failed' });
 }
 
+// ---- Görsel üretimi: sunucu üretip tarayıcıya iletir (anahtar sayfada görünmez) ----
+const imgHits = new Map();
+function imgLimited(ip) {
+  const now = Date.now();
+  const list = (imgHits.get(ip) || []).filter(t => now - t < 60000);
+  list.push(now);
+  imgHits.set(ip, list);
+  return list.length > 20;
+}
+async function fetchImage(url, headers) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 90000);
+  try {
+    const r = await fetch(url, { headers, signal: ctl.signal });
+    if (!r.ok) { console.error('Görsel hatası:', url.split('?')[0].slice(0, 60), r.status); return null; }
+    const ct = r.headers.get('content-type') || '';
+    if (!ct.startsWith('image/')) return null;
+    return { buf: Buffer.from(await r.arrayBuffer()), ct };
+  } catch (e) {
+    console.error('Görsel istisnası:', e.message);
+    return null;
+  } finally { clearTimeout(to); }
+}
+async function image(req, res) {
+  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  if (imgLimited(ip)) { res.writeHead(429); return res.end('rate_limited'); }
+  const q = new URL(req.url, 'http://x').searchParams;
+  const p = (q.get('p') || '').trim().slice(0, 500);
+  const seed = parseInt(q.get('s'), 10) || 1;
+  if (!p) { res.writeHead(400); return res.end('bad_request'); }
+  const enc = encodeURIComponent(p);
+  let out = null;
+  if (POLL_KEY) {
+    out = await fetchImage(`${GEN_BASE}/image/${enc}?model=${encodeURIComponent(IMG_MODEL)}&width=1024&height=1024&seed=${seed}&nologo=true`,
+      { Authorization: 'Bearer ' + POLL_KEY });
+  }
+  if (!out) out = await fetchImage(`${IMAGE_BASE}/prompt/${enc}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`, {});
+  if (!out) { res.writeHead(503); return res.end('image_failed'); }
+  res.writeHead(200, { 'Content-Type': out.ct, 'Cache-Control': 'public, max-age=31536000, immutable' });
+  res.end(out.buf);
+}
+
 // Basit hız sınırı: IP başına dakikada 20 istek
 const hits = new Map();
 function limited(ip) {
@@ -126,6 +168,9 @@ const WMO = {0:'açık',1:'çoğunlukla açık',2:'parçalı bulutlu',3:'kapalı
 const GEO_BASE = process.env.OPEN_METEO_GEO || 'https://geocoding-api.open-meteo.com';
 const WEATHER_BASE = process.env.OPEN_METEO_API || 'https://api.open-meteo.com';
 const IMAGE_BASE = process.env.GIKOH_IMAGE_BASE || 'https://image.pollinations.ai';
+const GEN_BASE = process.env.POLL_GEN_BASE || 'https://gen.pollinations.ai';
+const POLL_KEY = process.env.POLLINATIONS_KEY;
+const IMG_MODEL = process.env.GIKOH_IMAGE_MODEL || 'flux';
 
 async function getWeather(city) {
   city = String(city || '').trim().slice(0, 80);
@@ -149,7 +194,7 @@ function imageUrl(prompt) {
   prompt = String(prompt || '').trim().slice(0, 500);
   if (!prompt) return null;
   const seed = Math.floor(Math.random() * 1e9);
-  return `${IMAGE_BASE}/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`;
+  return `/api/image?p=${encodeURIComponent(prompt)}&s=${seed}`;
 }
 
 const TOOLS = [{ functionDeclarations: [
@@ -201,7 +246,7 @@ async function askGemini(msgs) {
         if (name === 'get_weather') result = await getWeather(args && args.city);
         else if (name === 'generate_image') {
           const u = imageUrl(args && args.prompt);
-          if (u && images.length < 2) { images.push(u); result = { durum: 'Görsel hazırlandı, kullanıcıya gösterilecek.' }; }
+          if (u && images.length < 4) { images.push(u); result = { durum: 'Görsel hazırlandı, kullanıcıya gösterilecek.' }; }
           else result = { error: 'Görsel oluşturulamadı' };
         } else result = { error: 'Bilinmeyen araç' };
       } catch (e) {
@@ -266,6 +311,7 @@ async function chat(req, res) {
 http.createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/api/chat') return chat(req, res);
   if (req.method === 'POST' && req.url === '/api/tts') return tts(req, res);
+  if (req.method === 'GET' && req.url.startsWith('/api/image?')) return image(req, res);
   if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     const flat = path.join(__dirname, 'index.html');
