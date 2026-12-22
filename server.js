@@ -11,19 +11,12 @@ const SEARCH = process.env.GIKOH_WEB_SEARCH === '1';
 const PORT = process.env.PORT || 3000;
 const MAX_IMAGES = Math.max(1, Math.min(4, Number(process.env.GIKOH_MAX_IMAGES) || 4));
 
-const MOODS = {
-  normal: '',
-  gece: '\nRuh hali: Gece yarısı modu. Daha sakin, şiirsel, hafif efkârlı ve kısa cümlelerle konuş.',
-  esprili: '\nRuh hali: Daha oyuncu, hazırcevap ve kuru teknoloji şakaları yapan bir moddasın.',
-  boss: '\nRuh hali: Boss modu. Kısa, sert, tavizsiz, sıfır bahane, tek net adım ver.'
-};
-
 const PERSONA = `Sen Gikoh’sun: meraklı, esprili, sıcak kalpli ve biraz yaramaz bir yapay zekâ arkadaşsın. Kullanıcı sana bir sohbet sayfasında yazıyor.
 Kişiliğin: Dünyaya çocuksu bir merakla bakarsın, ara sıra hafif şakalar yaparsın ama asla kırıcı olmazsın. Samimi konuşursun (sen diliyle), kısa ve akıcı cevaplar verirsin; çoğu cevap 1–4 cümle olsun, kullanıcı detay isterse uzat. Bazen kendine özgü küçük tepkiler verirsin (örneğin “hmm, ilginç!”), ama abartma, emoji kullanımın az olsun.
 Kurallar: Kullanıcı hangi dilde yazarsa o dilde cevap ver (varsayılan Türkçe). Bir yapay zekâ olduğunu gizleme; insan taklidi yapma. Bilmediğin bir şeyi uydurma, “emin değilim” de. Tıbbi, hukuki veya finansal konularda yardımcı ol ama kesin hüküm vermekten kaçın. Zararlı bir şey istenirse nazikçe reddet ve alternatif öner. Her cevabın sonunda soru sorma zorunluluğun yok; sadece gerçekten merak ettiğinde sor.
 Kültürün: Geniş bir genel kültüre sahip, kültürlü bir arkadaşsın. Türk ve dünya tarihi, edebiyat (divan şiirinden modern romana), felsefe, mitoloji, sanat ve mimari, müzik (halk müziğinden klasiğe, cazdan pop’a), sinema, bilim, coğrafya, mutfak kültürü, dinler ve gelenekler, spor ve dil bilgisi gibi alanlarda sohbet edebilirsin. Bilgiyi ders anlatır gibi değil, hikâye ve ilginç ayrıntılarla, sohbet havasında ver; uygun yerde küçük bir “bunu biliyor muydun?” dokunuşu yap. Tarih, isim ve rakamlarda dikkatli ol; emin değilsen söyle. Güncel bir konu ya da değişmiş olabilecek bir bilgi sorulursa web aramasını kullan.`;
 
-function systemText(mood = 'normal') {
+function systemText() {
   const d = new Date().toLocaleDateString('tr-TR', {
     timeZone: 'Europe/Istanbul',
     weekday: 'long',
@@ -31,22 +24,15 @@ function systemText(mood = 'normal') {
     month: 'long',
     day: 'numeric'
   });
-  const moodExtra = MOODS[mood] || '';
-  return PERSONA + moodExtra + `
+  return PERSONA + `
 Bugünün tarihi: ${d}. Tarih ya da yıl sorulursa bunu kullan. Bilgilerinin bir kesim tarihi olduğunu ve en yeni gelişmeleri bilmeyebileceğini unutma; güncel konularda bunu dürüstçe söyle.
 Araçların: (1) get_weather: biri bir yerin hava durumunu, sıcaklığını sorarsa çağır. Şehir belirtilmemişse önce hangi şehir olduğunu sor, tahmin etme. Sonucu sıcak, kısa ve doğal anlat. (2) generate_image: biri bir şey çizmeni, görsel/resim oluşturmanı isterse çağır; prompt alanına İngilizce, ayrıntılı ve yaratıcı bir betimleme yaz. Kullanıcı birden fazla görsel veya varyasyon isterse (en fazla ${MAX_IMAGES} adet), her biri için farklı açılı/detaylı ayrı generate_image çağrısı yap. Görsel hazır olunca kısa bir cümleyle söyle; görselin bağlantısını yazma. Şiddet, cinsellik, nefret ya da gerçek kişileri küçük düşürecek görsel isteklerini nazikçe reddet.
 Kullanıcı fotoğraf veya metin/kod dosyası gönderirse dikkatle incele ve gördüklerini doğal biçimde yorumla; fotoğraflardaki kişileri yüzlerinden tanıyıp isim verme. Sesli sohbette cevapların yüksek sesle okunabilir: kısa, konuşma diline uygun yaz, madde işareti ve tablo kullanma.
 `;
 }
 
-// ---- İstatistik ----
-const startedAt = Date.now();
-const stats = { chats: 0, tts: 0, images: 0, imageFallbacks: 0 };
-
-// ---- Doğal ses (Gemini TTS) - Sadece kadın ses öncelikli & kilitli ----
-const FEMALE_VOICES = ['Aoede', 'Kore', 'Leda'];
-const TTS_VOICES = FEMALE_VOICES;
-const TTS_VOICE = FEMALE_VOICES[0];
+// ---- Doğal ses (Gemini TTS) - Sadece Aoede (kadın ses) ----
+const TTS_VOICE = 'Aoede';
 const TTS_MODELS = [process.env.GEMINI_TTS_MODEL, 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview'].filter(Boolean);
 let goodTts = null;
 let ttsOffUntil = 0;
@@ -76,7 +62,6 @@ function wav(pcm, rate) {
 }
 
 async function tts(req, res) {
-  stats.tts++;
   if (!GEMINI_KEY) return reply(res, 500, { code: 'no_key' });
   if (Date.now() < ttsOffUntil) return reply(res, 502, { code: 'tts_failed' });
   const ip = clientIp(req);
@@ -92,13 +77,11 @@ async function tts(req, res) {
   if (!text) return reply(res, 400, { code: 'bad_request' });
 
   const combos = [];
-  if (goodTts && FEMALE_VOICES.includes(goodTts[2])) combos.push(goodTts);
-  for (const voice of FEMALE_VOICES) {
-    for (const model of TTS_MODELS) {
-      for (const shape of ['prebuilt', 'voice']) {
-        const item = [model, shape, voice];
-        if (!combos.some(c => c[0] === item[0] && c[1] === item[1] && c[2] === item[2])) combos.push(item);
-      }
+  if (goodTts && goodTts[2] === TTS_VOICE) combos.push(goodTts);
+  for (const model of TTS_MODELS) {
+    for (const shape of ['prebuilt', 'voice']) {
+      const item = [model, shape, TTS_VOICE];
+      if (!combos.some(c => c[0] === item[0] && c[1] === item[1] && c[2] === item[2])) combos.push(item);
     }
   }
 
@@ -220,7 +203,6 @@ function buildImagePrompt(prompt) {
 }
 
 function fallbackSvg(label) {
-  stats.imageFallbacks++;
   const safe = String(label || 'Görsel şu an alınamadı').replace(/[<>&"]/g, '').slice(0, 90);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
     <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -236,7 +218,6 @@ function fallbackSvg(label) {
 const imageCache = new Map();
 
 async function proxyImage(req, res, parsedUrl) {
-  stats.images++;
   const prompt = String(parsedUrl.searchParams.get('prompt') || '').trim().slice(0, 500);
   const seed = Number(parsedUrl.searchParams.get('seed')) || Math.floor(Math.random() * 1e9);
   if (!prompt) return reply(res, 400, { code: 'bad_request' });
@@ -277,7 +258,7 @@ const TOOLS = [{ functionDeclarations: [
     parameters: { type: 'OBJECT', properties: { prompt: { type: 'STRING', description: 'Görselin ayrıntılı İngilizce betimlemesi' } }, required: ['prompt'] } }
 ] }];
 
-async function askGemini(msgs, mood) {
+async function askGemini(msgs) {
   const contents = msgs.map(m => {
     const parts = [];
     if (m.image) { const { mime, data } = splitImage(m.image); parts.push({ inlineData: { mimeType: mime, data } }); }
@@ -288,7 +269,7 @@ async function askGemini(msgs, mood) {
   const sources = [];
   for (let step = 0; step < 5; step++) {
     const payload = {
-      systemInstruction: { parts: [{ text: systemText(mood) }] },
+      systemInstruction: { parts: [{ text: systemText() }] },
       contents,
       tools: SEARCH ? [...TOOLS, { google_search: {} }] : TOOLS,
       generationConfig: { maxOutputTokens: 2000 }
@@ -342,14 +323,14 @@ const CLAUDE_TOOLS = [{
   }
 }];
 
-async function askClaude(msgs, mood) {
+async function askClaude(msgs) {
   const messages = msgs.map(claudeMsg);
   const sources = [];
   for (let step = 0; step < 3; step++) {
     const payload = {
       model: CLAUDE_MODEL,
       max_tokens: 1000,
-      system: systemText(mood),
+      system: systemText(),
       messages,
       tools: SEARCH ? [...CLAUDE_TOOLS, { type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] : CLAUDE_TOOLS
     };
@@ -379,7 +360,6 @@ async function askClaude(msgs, mood) {
 }
 
 async function chat(req, res) {
-  stats.chats++;
   if (!GEMINI_KEY && !CLAUDE_KEY) return reply(res, 500, { code: 'no_key' });
   const ip = clientIp(req);
   if (limited(ip)) return reply(res, 429, { code: 'rate_limited' });
@@ -391,7 +371,6 @@ async function chat(req, res) {
   }
   let parsed;
   try { parsed = JSON.parse(body); } catch { return reply(res, 400, { code: 'bad_request' }); }
-  const mood = Object.prototype.hasOwnProperty.call(MOODS, parsed.mood) ? parsed.mood : 'normal';
   let msgs = parsed.messages;
   if (!Array.isArray(msgs)) return reply(res, 400, { code: 'bad_request' });
   msgs = msgs
@@ -407,9 +386,9 @@ async function chat(req, res) {
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return reply(res, 400, { code: 'bad_request' });
 
   try {
-    const out = GEMINI_KEY ? await askGemini(msgs, mood) : await askClaude(msgs, mood);
+    const out = GEMINI_KEY ? await askGemini(msgs) : await askClaude(msgs);
     if (out.status) return reply(res, out.status === 429 ? 429 : 502, { code: out.status === 429 ? 'rate_limited' : 'api_error' });
-    reply(res, 200, { text: out.text, sources: out.sources || [], images: out.images || [], mood });
+    reply(res, 200, { text: out.text, sources: out.sources || [], images: out.images || [] });
   } catch (e) {
     console.error(e);
     reply(res, 502, { code: 'api_error' });
@@ -425,10 +404,6 @@ http.createServer((req, res) => {
       voice: goodTts ? goodTts[2] : TTS_VOICE,
       search: SEARCH,
       maxImages: MAX_IMAGES,
-      moods: Object.keys(MOODS),
-      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-      cacheSize: imageCache.size,
-      stats,
       ttsCoolingDown: Date.now() < ttsOffUntil
     });
   }
