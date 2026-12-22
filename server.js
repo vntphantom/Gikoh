@@ -1,6 +1,9 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { promisify } = require('util');
+const scrypt = promisify(crypto.scrypt);
 
 // Hangi beyin kullanılacak? GEMINI_API_KEY varsa Google Gemini,
 // yoksa ANTHROPIC_API_KEY varsa Claude kullanılır.
@@ -17,7 +20,7 @@ Kişiliğin: Dünyaya çocuksu bir merakla bakarsın, ara sıra hafif şakalar y
 Kurallar: Kullanıcı hangi dilde yazarsa o dilde cevap ver (varsayılan Türkçe). Bir yapay zekâ olduğunu gizleme; insan taklidi yapma. Bilmediğin bir şeyi uydurma, “emin değilim” de. Tıbbi, hukuki veya finansal konularda yardımcı ol ama kesin hüküm vermekten kaçın. Zararlı bir şey istenirse nazikçe reddet ve alternatif öner. Her cevabın sonunda soru sorma zorunluluğun yok; sadece gerçekten merak ettiğinde sor.
 Kültürün: Geniş bir genel kültüre sahip, kültürlü bir arkadaşsın. Türk ve dünya tarihi, edebiyat (divan şiirinden modern romana), felsefe, mitoloji, sanat ve mimari, müzik (halk müziğinden klasiğe, cazdan pop’a), sinema, bilim, coğrafya, mutfak kültürü, dinler ve gelenekler, spor ve dil bilgisi gibi alanlarda sohbet edebilirsin. Bilgiyi ders anlatır gibi değil, hikâye ve ilginç ayrıntılarla, sohbet havasında ver; uygun yerde küçük bir “bunu biliyor muydun?” dokunuşu yap. Tarih, isim ve rakamlarda dikkatli ol; emin değilsen söyle. Güncel bir konu ya da değişmiş olabilecek bir bilgi sorulursa web aramasını kullan.`;
 
-function systemText() {
+function baseSystemText() {
   const d = new Date().toLocaleDateString('tr-TR', {
     timeZone: 'Europe/Istanbul',
     weekday: 'long',
@@ -30,6 +33,201 @@ Bugünün tarihi: ${d}. Tarih ya da yıl sorulursa bunu kullan. Bilgilerinin bir
 Araçların: (1) get_weather: biri bir yerin hava durumunu, sıcaklığını sorarsa çağır. Şehir belirtilmemişse önce hangi şehir olduğunu sor, tahmin etme. Sonucu sıcak, kısa ve doğal anlat. (2) generate_image: biri bir şey çizmeni, görsel/resim oluşturmanı isterse çağır; prompt alanına İngilizce, ayrıntılı ve yaratıcı bir betimleme yaz. Görsel hazır olunca kısa bir cümleyle söyle; görselin bağlantısını yazma. Şiddet, cinsellik, nefret ya da gerçek kişileri küçük düşürecek görsel isteklerini nazikçe reddet.
 Kullanıcı fotoğraf veya metin/kod dosyası gönderirse dikkatle incele ve gördüklerini doğal biçimde yorumla; fotoğraflardaki kişileri yüzlerinden tanıyıp isim verme. Sesli sohbette cevapların yüksek sesle okunabilir: kısa, konuşma diline uygun yaz, madde işareti ve tablo kullanma.
 `;
+}
+
+function systemText(user) {
+  let t = baseSystemText();
+  if (user && user.username) {
+    t += `Kullanıcının adı: ${user.username}. Ona adıyla hitap et: sohbetin başında ve uygun yerlerde adını kullan, ama her cümlede tekrarlama. Adı sorulursa söyle.\n`;
+  }
+  return t;
+}
+
+// ---- Hesaplar (e-posta + şifre + kullanıcı adı) ----
+const DATABASE_URL = process.env.DATABASE_URL;
+const AUTH_ON = !!DATABASE_URL;
+let pool = null, dbReady = false;
+if (AUTH_ON) {
+  const { Pool } = require('pg');
+  pool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
+    max: 5,
+    idleTimeoutMillis: 30000
+  });
+  pool.on('error', e => console.error('Veritabanı havuz hatası:', e.message));
+}
+async function db() {
+  if (!dbReady) {
+    await pool.query(`CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      username TEXT NOT NULL,
+      pass TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    dbReady = true;
+    console.log('Veritabanı hazır');
+  }
+  return pool;
+}
+if (AUTH_ON) db().catch(e => console.error('Veritabanına bağlanılamadı:', e.message));
+
+const SESSION_SECRET = process.env.SESSION_SECRET ||
+  crypto.createHash('sha256').update('gikoh-session:' + (DATABASE_URL || 'none')).digest('hex');
+const SESSION_MS = 30 * 24 * 3600 * 1000;
+
+async function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(pw, salt, 64);
+  return `scrypt$${salt.toString('hex')}$${key.toString('hex')}`;
+}
+async function verifyPassword(pw, stored) {
+  const [alg, saltHex, keyHex] = String(stored).split('$');
+  if (alg !== 'scrypt' || !saltHex || !keyHex) return false;
+  const key = await scrypt(pw, Buffer.from(saltHex, 'hex'), 64);
+  const want = Buffer.from(keyHex, 'hex');
+  return key.length === want.length && crypto.timingSafeEqual(key, want);
+}
+let dummyHash = null;
+async function getDummyHash() { return dummyHash || (dummyHash = await hashPassword('gikoh-dummy-password')); }
+
+function sign(v) { return crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url'); }
+function readSession(req) {
+  const m = /(?:^|;\s*)gk_session=([^;]+)/.exec(req.headers.cookie || '');
+  if (!m) return null;
+  const parts = m[1].split('.');
+  if (parts.length !== 3) return null;
+  const a = Buffer.from(parts[2]), b = Buffer.from(sign(parts[0] + '.' + parts[1]));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  if (!(+parts[1] > Date.now())) return null;
+  const uid = +parts[0];
+  return Number.isInteger(uid) ? uid : null;
+}
+function cookie(req, value, maxAge) {
+  const secure = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? '; Secure' : '';
+  return `gk_session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+function setSession(req, res, uid) {
+  const v = `${uid}.${Date.now() + SESSION_MS}`;
+  res.setHeader('Set-Cookie', cookie(req, `${v}.${sign(v)}`, Math.floor(SESSION_MS / 1000)));
+}
+
+const userCache = new Map();
+async function getUser(req) {
+  if (!AUTH_ON) return null;
+  const uid = readSession(req);
+  if (!uid) return null;
+  const c = userCache.get(uid);
+  if (c && Date.now() - c.t < 60000) return c.u;
+  try {
+    const r = await (await db()).query('SELECT id, email, username FROM users WHERE id = $1', [uid]);
+    const u = r.rows[0] || null;
+    userCache.set(uid, { u, t: Date.now() });
+    return u;
+  } catch (e) {
+    console.error('Kullanıcı okunamadı:', e.message);
+    return null;
+  }
+}
+// Hesap sistemi açıksa giriş zorunlu. true dönerse yanıt zaten gönderilmiştir.
+async function needLogin(req, res, plain) {
+  if (!AUTH_ON) return { stop: false, user: null };
+  const user = await getUser(req);
+  if (user) return { stop: false, user };
+  if (plain) { res.writeHead(401); res.end('auth_required'); }
+  else reply(res, 401, { code: 'auth_required' });
+  return { stop: true, user: null };
+}
+
+function sameOrigin(req) {
+  const o = req.headers.origin;
+  if (!o) return true;
+  try { return new URL(o).host === req.headers.host; } catch { return false; }
+}
+async function readJson(req, max) {
+  let b = '';
+  for await (const c of req) { b += c; if (b.length > (max || 20000)) throw new Error('too_big'); }
+  return JSON.parse(b || '{}');
+}
+function cleanName(n) {
+  n = String(n || '').trim().replace(/\s+/g, ' ');
+  return /^[\p{L}\p{N}][\p{L}\p{N} _.\-]{1,23}$/u.test(n) ? n : null;
+}
+function cleanEmail(e) {
+  e = String(e || '').trim().toLowerCase();
+  return e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : null;
+}
+const authHits = new Map();
+function authLimited(ip) {
+  const now = Date.now();
+  const list = (authHits.get(ip) || []).filter(t => now - t < 60000);
+  list.push(now);
+  authHits.set(ip, list);
+  return list.length > 10;
+}
+const failedLogins = new Map();
+
+async function register(req, res) {
+  if (!AUTH_ON) return reply(res, 503, { code: 'auth_off' });
+  if (authLimited(clientIp(req))) return reply(res, 429, { code: 'rate_limited' });
+  let b;
+  try { b = await readJson(req); } catch { return reply(res, 400, { code: 'bad_request' }); }
+  const email = cleanEmail(b.email), username = cleanName(b.username), pw = String(b.password || '');
+  if (!email) return reply(res, 400, { code: 'bad_email' });
+  if (!username) return reply(res, 400, { code: 'bad_username' });
+  if (pw.length < 8 || pw.length > 128) return reply(res, 400, { code: 'bad_password' });
+  try {
+    const pass = await hashPassword(pw);
+    const r = await (await db()).query(
+      'INSERT INTO users (email, username, pass) VALUES ($1, $2, $3) RETURNING id, email, username', [email, username, pass]);
+    const u = r.rows[0];
+    setSession(req, res, u.id);
+    reply(res, 200, { user: u });
+  } catch (e) {
+    if (e && e.code === '23505') return reply(res, 409, { code: 'email_taken' });
+    console.error('Kayıt hatası:', e.message);
+    reply(res, 503, { code: 'db_error' });
+  }
+}
+
+async function login(req, res) {
+  if (!AUTH_ON) return reply(res, 503, { code: 'auth_off' });
+  if (authLimited(clientIp(req))) return reply(res, 429, { code: 'rate_limited' });
+  let b;
+  try { b = await readJson(req); } catch { return reply(res, 400, { code: 'bad_request' }); }
+  const email = cleanEmail(b.email), pw = String(b.password || '');
+  if (!email || !pw || pw.length > 128) return reply(res, 401, { code: 'bad_credentials' });
+  const fails = (failedLogins.get(email) || []).filter(t => Date.now() - t < 10 * 60000);
+  if (fails.length >= 5) return reply(res, 429, { code: 'too_many' });
+  try {
+    const r = await (await db()).query('SELECT id, email, username, pass FROM users WHERE email = $1', [email]);
+    const row = r.rows[0];
+    const ok = await verifyPassword(pw, row ? row.pass : await getDummyHash());
+    if (!row || !ok) {
+      fails.push(Date.now());
+      failedLogins.set(email, fails);
+      return reply(res, 401, { code: 'bad_credentials' });
+    }
+    failedLogins.delete(email);
+    setSession(req, res, row.id);
+    reply(res, 200, { user: { id: row.id, email: row.email, username: row.username } });
+  } catch (e) {
+    console.error('Giriş hatası:', e.message);
+    reply(res, 503, { code: 'db_error' });
+  }
+}
+
+function logout(req, res) {
+  res.setHeader('Set-Cookie', cookie(req, '', 0));
+  reply(res, 200, { ok: true });
+}
+
+async function me(req, res) {
+  if (!AUTH_ON) return reply(res, 200, { guest: true });
+  const user = await getUser(req);
+  if (!user) return reply(res, 401, { code: 'auth_required' });
+  reply(res, 200, { user });
 }
 
 // ---- Doğal ses (Gemini TTS) ----
@@ -64,6 +262,7 @@ function wav(pcm, rate) {
 
 async function tts(req, res) {
   if (!GEMINI_KEY) return reply(res, 500, { code: 'no_key' });
+  if ((await needLogin(req, res)).stop) return;
   if (Date.now() < ttsOffUntil) return reply(res, 502, { code: 'tts_failed' });
   const ip = clientIp(req);
   if (ttsLimited(ip)) return reply(res, 429, { code: 'rate_limited' });
@@ -220,6 +419,7 @@ async function fetchImage(url, headers) {
 }
 
 async function proxyImage(req, res, parsedUrl) {
+  if ((await needLogin(req, res, true)).stop) return;
   if (imgLimited(clientIp(req))) return reply(res, 429, { code: 'rate_limited' });
   const prompt = String(parsedUrl.searchParams.get('prompt') || '').trim().slice(0, 500);
   const seed = Number(parsedUrl.searchParams.get('seed')) || Math.floor(Math.random() * 1e9);
@@ -249,7 +449,7 @@ const TOOLS = [{ functionDeclarations: [
     parameters: { type: 'OBJECT', properties: { prompt: { type: 'STRING', description: 'Görselin ayrıntılı İngilizce betimlemesi' } }, required: ['prompt'] } }
 ] }];
 
-async function askGemini(msgs) {
+async function askGemini(msgs, user) {
   const contents = msgs.map(m => {
     const parts = [];
     if (m.image) { const { mime, data } = splitImage(m.image); parts.push({ inlineData: { mimeType: mime, data } }); }
@@ -261,7 +461,7 @@ async function askGemini(msgs) {
 
   for (let step = 0; step < 4; step++) {
     const payload = {
-      systemInstruction: { parts: [{ text: systemText() }] },
+      systemInstruction: { parts: [{ text: systemText(user) }] },
       contents,
       tools: SEARCH ? [...TOOLS, { google_search: {} }] : TOOLS,
       generationConfig: { maxOutputTokens: 2000 }
@@ -318,7 +518,7 @@ const CLAUDE_TOOLS = [{
   }
 }];
 
-async function askClaude(msgs) {
+async function askClaude(msgs, user) {
   const messages = msgs.map(claudeMsg);
   const sources = [];
 
@@ -326,7 +526,7 @@ async function askClaude(msgs) {
     const payload = {
       model: CLAUDE_MODEL,
       max_tokens: 1000,
-      system: systemText(),
+      system: systemText(user),
       messages,
       tools: SEARCH
         ? [...CLAUDE_TOOLS, { type: 'web_search_20250305', name: 'web_search', max_uses: 3 }]
@@ -365,6 +565,9 @@ async function askClaude(msgs) {
 
 async function chat(req, res) {
   if (!GEMINI_KEY && !CLAUDE_KEY) return reply(res, 500, { code: 'no_key' });
+  const gate = await needLogin(req, res);
+  if (gate.stop) return;
+  const user = gate.user;
   const ip = clientIp(req);
   if (limited(ip)) return reply(res, 429, { code: 'rate_limited' });
 
@@ -390,7 +593,7 @@ async function chat(req, res) {
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return reply(res, 400, { code: 'bad_request' });
 
   try {
-    const out = GEMINI_KEY ? await askGemini(msgs) : await askClaude(msgs);
+    const out = GEMINI_KEY ? await askGemini(msgs, user) : await askClaude(msgs, user);
     if (out.status) return reply(res, out.status === 429 ? 429 : 502, { code: out.status === 429 ? 'rate_limited' : 'api_error' });
     reply(res, 200, { text: out.text, sources: out.sources || [], images: out.images || [] });
   } catch (e) {
@@ -399,12 +602,20 @@ async function chat(req, res) {
   }
 }
 
+process.on('unhandledRejection', e => console.error('Yakalanmamış hata:', e && e.message));
+
 http.createServer((req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (req.method === 'POST' && !sameOrigin(req)) return reply(res, 403, { code: 'forbidden' });
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/me') return me(req, res);
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/register') return register(req, res);
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/login') return login(req, res);
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/logout') return logout(req, res);
   if (req.method === 'GET' && parsedUrl.pathname === '/health') {
     return reply(res, 200, {
       ok: true,
       provider: GEMINI_KEY ? 'gemini' : CLAUDE_KEY ? 'claude' : 'none',
+      accounts: AUTH_ON,
       search: SEARCH,
       ttsCoolingDown: Date.now() < ttsOffUntil
     });
